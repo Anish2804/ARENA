@@ -3,6 +3,19 @@
 **The Operating System for AI Workers.**  
 *Orchestrate. Evaluate. Evolve.*
 
+### Live
+
+| | Link |
+|---|---|
+| **App** (Vercel) | https://arena-five-lilac.vercel.app |
+| **Orchestration dashboard** | https://arena-five-lilac.vercel.app/orchestration |
+| **API** (Render) | https://arena-backend-kehg.onrender.com |
+| **API docs** (OpenAPI) | https://arena-backend-kehg.onrender.com/docs |
+| **Worker / queue health** | https://arena-backend-kehg.onrender.com/api/orchestrator/health |
+
+The backend runs on Render's free plan with a Render Key Value (Redis) queue and 12 embedded
+workers. It sleeps when idle, so the first request after a quiet period can take 30–60 s.
+
 ---
 
 ## 1. Overview
