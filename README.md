@@ -16,6 +16,11 @@
 The backend runs on Render's free plan with a Render Key Value (Redis) queue and 12 embedded
 workers. It sleeps when idle, so the first request after a quiet period can take 30–60 s.
 
+![Orchestration dashboard: 12-worker pool on a Redis queue, job table with per-attempt timing, and a task's execute → evaluate → finalize dependency graph](docs/orchestration-dashboard.png)
+
+*The live Orchestration dashboard after a 4-agent task: 12 heartbeat-monitored workers, 9 jobs
+(execute → evaluate → finalize) all succeeding on the first attempt, and the task's dependency graph.*
+
 ---
 
 ## 1. Overview
