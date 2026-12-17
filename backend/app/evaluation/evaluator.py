@@ -2,6 +2,7 @@ import json
 import math
 import logging
 from app.config.settings import settings
+from app.orchestrator.policy import is_retryable_exception
 
 logger = logging.getLogger("arena.evaluator")
 
@@ -42,7 +43,9 @@ async def evaluate_response(task_prompt: str, agent_response: str) -> dict:
             "quality_score": 0.0,
             "accuracy_score": 0.0,
             "evaluator_feedback": "Evaluation error: No suitable API key configured for evaluator.",
-            "decision": "rejected"
+            "decision": "rejected",
+            "error": True,
+            "retryable": False,
         }
 
     try:
@@ -93,7 +96,9 @@ async def evaluate_response(task_prompt: str, agent_response: str) -> dict:
             "quality_score": 0.0,
             "accuracy_score": 0.0,
             "evaluator_feedback": f"Evaluation error: {error_msg}",
-            "decision": "rejected"
+            "decision": "rejected",
+            "error": True,
+            "retryable": is_retryable_exception(e),
         }
 
 def calculate_final_score(quality: float, accuracy: float, cost: float, latency_ms: float) -> float:

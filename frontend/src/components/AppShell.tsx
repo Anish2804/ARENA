@@ -93,6 +93,8 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                     <span className="font-medium">Key Features</span>
                   </div>
                   <ul className="list-disc list-inside text-white/50 space-y-1 ml-1">
+                    <li>Distributed worker pool on a Redis-backed task queue</li>
+                    <li>Dependency-aware scheduling with retries, timeouts and crash recovery</li>
                     <li>Real-time telemetry and latency tracking</li>
                     <li>Automated quality and accuracy scoring</li>
                     <li>Cost estimation per inference cycle</li>

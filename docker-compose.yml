@@ -1,9 +1,13 @@
-version: '3.8'
-
+# Full local stack: PostgreSQL + Redis + API + horizontally scalable workers + dashboard.
+#
+#   docker compose up --build                       # 1 API + 2 worker processes (24 workers)
+#   docker compose up --build --scale worker=4      # scale out
+#
+# LLM keys are read from backend/.env (optional; without them agent jobs fail permanently,
+# which still exercises the queue, DAG and retry machinery).
 services:
   db:
-    image: postgres:15
-    container_name: arena_db
+    image: postgres:16-alpine
     environment:
       POSTGRES_USER: arena
       POSTGRES_PASSWORD: arena_password
@@ -12,6 +16,65 @@ services:
       - "5432:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U arena -d arena"]
+      interval: 3s
+      retries: 20
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      retries: 20
+
+  api:
+    build: ./backend
+    env_file:
+      - path: ./backend/.env
+        required: false
+    environment: &backend-env
+      DATABASE_URL: postgresql+psycopg://arena:arena_password@db:5432/arena
+      REDIS_URL: redis://redis:6379/0
+      CORS_ORIGINS: http://localhost:3000
+      # The API only enqueues work; dedicated worker processes execute it.
+      EMBEDDED_WORKERS: "false"
+    ports:
+      - "8000:8000"
+    depends_on:
+      db: { condition: service_healthy }
+      redis: { condition: service_healthy }
+
+  worker:
+    build: ./backend
+    command: ["python", "worker.py"]
+    env_file:
+      - path: ./backend/.env
+        required: false
+    environment:
+      <<: *backend-env
+      WORKER_CONCURRENCY: "12"
+    deploy:
+      replicas: 2
+    stop_grace_period: 30s
+    depends_on:
+      api: { condition: service_started }
+
+  frontend:
+    build:
+      context: ./frontend
+      args:
+        NEXT_PUBLIC_API_URL: http://localhost:8000
+    ports:
+      - "3000:3000"
+    depends_on:
+      - api
 
 volumes:
   postgres_data:
+  redis_data:

@@ -75,3 +75,57 @@ class ActivityEvent(Base):
     message = Column(String, nullable=False)
     metadata_json = Column(JSON, nullable=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
+
+
+class Job(Base):
+    """A unit of work in the orchestration DAG, persisted for execution tracking.
+
+    Redis (or the in-process queue) only transports job ids; PostgreSQL is the
+    source of truth for state, attempts, results and dependencies.
+    """
+    __tablename__ = "jobs"
+
+    id = Column(String, primary_key=True, index=True)
+    task_id = Column(String, ForeignKey("tasks.id"), nullable=True, index=True)
+    agent_run_id = Column(String, ForeignKey("agent_runs.id"), nullable=True)
+    kind = Column(String, nullable=False)  # agent.execute | agent.evaluate | task.finalize
+    # pending -> queued -> running -> succeeded
+    #                      running -> retrying -> queued ...
+    #                      running -> dead (retries exhausted / permanent error)
+    # pending -> skipped (upstream failed)   pending|queued|retrying -> cancelled
+    status = Column(String, nullable=False, default="pending", index=True)
+    payload = Column(JSON, nullable=True)
+    result = Column(JSON, nullable=True)
+    depends_on = Column(JSON, nullable=False, default=list)
+    trigger_rule = Column(String, nullable=False, default="all_success")  # all_success | all_done
+    attempts = Column(Integer, nullable=False, default=0)
+    max_attempts = Column(Integer, nullable=False, default=3)
+    timeout_seconds = Column(Float, nullable=False, default=60.0)
+    worker_id = Column(String, nullable=True)
+    last_error = Column(Text, nullable=True)
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+    queued_at = Column(DateTime(timezone=True), nullable=True)
+    started_at = Column(DateTime(timezone=True), nullable=True)
+    finished_at = Column(DateTime(timezone=True), nullable=True)
+    next_retry_at = Column(DateTime(timezone=True), nullable=True)
+    first_failed_at = Column(DateTime(timezone=True), nullable=True)
+    duration_ms = Column(Float, nullable=True)
+
+    attempt_log = relationship("JobAttempt", back_populates="job", order_by="JobAttempt.attempt")
+
+
+class JobAttempt(Base):
+    """One execution attempt of a job by a worker (for failure diagnosis)."""
+    __tablename__ = "job_attempts"
+
+    id = Column(String, primary_key=True, index=True)
+    job_id = Column(String, ForeignKey("jobs.id"), nullable=False, index=True)
+    attempt = Column(Integer, nullable=False)
+    worker_id = Column(String, nullable=True)
+    status = Column(String, nullable=False, default="running")  # running | succeeded | failed | timeout | recovered
+    error = Column(Text, nullable=True)
+    started_at = Column(DateTime(timezone=True), nullable=True)
+    finished_at = Column(DateTime(timezone=True), nullable=True)
+    duration_ms = Column(Float, nullable=True)
+
+    job = relationship("Job", back_populates="attempt_log")

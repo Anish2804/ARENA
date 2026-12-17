@@ -19,29 +19,29 @@ ARENA receives a task, matches it across a roster of differentiated AI agents, e
 
 ## 2. Architecture
 
-The system features clean decoupling between client presentation, high-concurrency orchestration, deterministic evaluation, and cloud persistence:
+ARENA runs every task through a **distributed worker orchestration layer**: the API persists a
+dependency graph of jobs in PostgreSQL, pushes runnable job ids onto a **Redis-backed reliable
+queue**, and a pool of concurrent async workers (12 per process by default, any number of
+processes) executes them with retry policies, timeouts and crash recovery.
 
 ```text
-User creates task (Next.js Dashboard)
-                  ↓
-       FastAPI Background Dispatch
-                  ↓
-   Agent Matching & Concurrent Execution
-                  ↓
-┌─────────────────┬─────────────────┬─────────────────┬─────────────────┐
-│  Research-Pro   │   Precision-X   │  Fast-Research  │  General-Agent  │
-│ (Deep Analysis) │ (Factual Rigor) │ (Low Cost/Time) │ (Balanced Mode) │
-└────────┬────────┴────────┬────────┴────────┬────────┴────────┬────────┘
-         │                 │                 │                 │
-         └─────────────────┴────────┬────────┴─────────────────┘
-                                    ↓
-                 Evaluator (LLM-as-a-Judge on Groq)
-                                    ↓
-              Composite Multi-Vector Scoring (0 - 100)
-                                    ↓
-            Neon PostgreSQL Database (Async SQLAlchemy)
-                                    ↓
-            Live Leaderboard & Historical Analytics
+ Next.js dashboard ──REST──▶ FastAPI ──(1) persist job DAG──▶ PostgreSQL (jobs, job_attempts)
+                                  │
+                                  └─(2) enqueue roots──▶ Redis
+                                                          ├─ queue:ready        (LIST)
+                                                          ├─ queue:processing   (LIST)  + leases (HASH)
+                                                          ├─ queue:delayed      (ZSET, retry backoff)
+                                                          ├─ queue:dead         (dead-letter LIST)
+                                                          └─ workers / heartbeats (TTL keys)
+                                                                 │ atomic lease (Lua)
+              ┌─────────────────────────┬──────────────────────┴─┬─────────────────────────┐
+         worker process A          worker process B          worker process N   (python worker.py)
+         12 async workers          12 async workers          ...
+         + heartbeat / reaper / reconciler loops
+              │
+   per task DAG:  agent.execute(A) ─▶ agent.evaluate(A) ─┐
+                  agent.execute(B) ─▶ agent.evaluate(B) ─┼─▶ task.finalize ─▶ leaderboard
+                  agent.execute(C) ─▶ agent.evaluate(C) ─┘   (trigger rule: all_done)
 ```
 
 ### Technology Stack
@@ -49,6 +49,8 @@ User creates task (Next.js Dashboard)
 - **Backend**: FastAPI 0.115+, Python 3.12, Uvicorn, Pydantic v2.
 - **Database**: Remote Neon PostgreSQL serverless database with async pooling (`psycopg` / `SQLAlchemy 2.0`).
 - **Inference Engine**: Groq Cloud API with `openai/gpt-oss-20b` for high-throughput ultra-low-latency execution.
+- **Orchestration**: Redis 7 task queue (`redis.asyncio` + Lua), asyncio worker pool, PostgreSQL execution tracking.
+- **Infrastructure**: Docker / Docker Compose (Postgres, Redis, API, horizontally scaled workers, dashboard).
 
 ---
 
@@ -85,7 +87,41 @@ The result is clamped between `0.0` and `100.0` and rounded to one decimal place
 
 ---
 
-## 5. Environment Variables & Security
+## 5. Distributed Worker Orchestration
+
+| Concern | Implementation (`backend/app/orchestrator/`) |
+|---|---|
+| **Task queue** | `queue.py` – reliable-queue pattern on Redis: a Lua script atomically moves a job from `ready` to `processing` and records the lease, so a job is never handed to two workers. An in-memory backend with identical semantics is used when `REDIS_URL` is unset. |
+| **Dependency-aware scheduling** | `scheduler.py` – each task becomes a DAG (`execute → evaluate → finalize`), validated with Kahn's algorithm (cycle / unknown-dependency detection). Jobs are released when dependencies satisfy their trigger rule: `all_success` (skip cascades on upstream failure) or `all_done` (finalize always runs). Propagation is serialised per task with a `FOR NO KEY UPDATE` row lock so siblings finishing simultaneously can't strand a dependent. |
+| **Worker pool** | `worker.py` – `WORKER_CONCURRENCY` async workers per process; claims are an atomic compare-and-set (`UPDATE … WHERE status IN ('queued','retrying')`) so duplicate deliveries execute once. Workers survive handler/DB errors and are restarted by a supervisor if they die. |
+| **Retry policy** | `policy.py` – capped exponential backoff with jitter (`RETRY_BASE_DELAY`, `RETRY_MAX_DELAY`, `JOB_MAX_ATTEMPTS`). Errors are classified: rate limits, timeouts, 5xx and network errors are retried; auth/bad-request/missing-key errors go straight to the dead-letter queue. Delayed retries sit in a Redis ZSET until due. |
+| **Timeouts** | Every job runs under `asyncio.wait_for` with a per-kind timeout (`AGENT_JOB_TIMEOUT`, `EVAL_JOB_TIMEOUT`); the provider call gets a slightly shorter timeout so it fails first. |
+| **Failure recovery** | Workers heartbeat into Redis with a TTL. A **reaper** re-queues leases held by workers whose heartbeat expired (process crash, `kill -9`, node loss) or that no longer own the job; a **reconciler** re-enqueues anything PostgreSQL says is runnable but the queue lost, and releases stranded pending jobs. Handlers are idempotent, so re-execution is safe. |
+| **Execution tracking** | `jobs` and `job_attempts` tables record status, attempt history (worker, outcome, error, duration), dependencies, results, `first_failed_at` → used to measure failure-recovery time. |
+
+### Monitoring API
+
+| Method | Endpoint | Description |
+|---|---|---|
+| `GET` | `/api/workers` | Every worker: alive/busy, current job and elapsed time, processed/failed counts, heartbeat age |
+| `GET` | `/api/queue/stats` | Ready / leased / delayed / dead-letter depths and lifetime counters (retries, timeouts, recoveries) |
+| `GET` | `/api/jobs?status=&kind=&task_id=&limit=&offset=` | Paginated, filterable job list |
+| `GET` | `/api/jobs/{id}` | Job detail with attempt log, dependencies and dependents (failure diagnosis) |
+| `POST` | `/api/jobs/{id}/retry` | Re-queue a dead/cancelled/skipped job and reopen everything downstream of it |
+| `POST` | `/api/jobs/{id}/cancel` | Cancel a pending/queued/retrying job (dependents resolve by trigger rule) |
+| `GET` | `/api/tasks/{id}/graph` | The task's job DAG as nodes and edges |
+| `GET` | `/api/orchestrator/metrics` | Status/kind breakdown, success rate, p50/p95 job latency, throughput, recovered jobs and mean/p95 recovery time |
+| `GET` | `/api/orchestrator/health`, `/health` | Queue backend + connectivity, live worker count |
+
+The **Orchestration** page in the dashboard (`/orchestration`) visualises all of this live: worker grid per process, queue depth, retries, recovery time, a filterable job table, attempt timelines, the task DAG and retry/cancel actions.
+
+### Verified behaviour
+
+The test-suite (`backend/tests`, 42 tests, runs on SQLite or real Postgres via `TEST_DATABASE_URL`) covers DAG ordering, trigger rules, cycle detection, backoff bounds, error classification, both queue backends (exactly-once leasing under 12-way contention, delayed promotion, idempotent recovery, heartbeat expiry), retries, permanent failures, timeouts, crashed-worker recovery, reconciliation, manual retry/cancel through the REST API, and a load test of **1,008 job executions on 12 concurrent workers** (peak concurrency 12). It was also exercised with Docker Compose (Postgres + Redis + API + 2 worker processes): 360 tasks / 3,240 jobs submitted in bursts drained with no stuck jobs, and after `kill -9` of a worker container its 12 in-flight jobs were recovered by the surviving process within one heartbeat TTL.
+
+---
+
+## 6. Environment Variables & Security
 
 Secrets and credentials are kept strictly server-side and are never committed to version control.
 
@@ -102,6 +138,11 @@ LLM_MODEL=openai/gpt-oss-20b
 
 # Allowed CORS Origins (comma-separated)
 CORS_ORIGINS=http://localhost:3000,http://127.0.0.1:3000
+
+# Orchestration (optional; see backend/.env.example for every knob)
+REDIS_URL=redis://localhost:6379/0
+EMBEDDED_WORKERS=true
+WORKER_CONCURRENCY=12
 ```
 
 ### Frontend (`frontend/.env.local`)
@@ -112,9 +153,19 @@ NEXT_PUBLIC_API_URL=http://localhost:8000
 
 ---
 
-## 6. Setup & Local Development
+## 7. Setup & Local Development
 
-No Docker daemon is required. The backend connects directly to your Neon PostgreSQL instance and the frontend connects via `NEXT_PUBLIC_API_URL`.
+### Option A – Docker Compose (full distributed stack)
+
+```bash
+docker compose up --build                    # Postgres, Redis, API, 2 worker processes (24 workers), dashboard
+docker compose up --build --scale worker=4   # scale workers horizontally
+```
+Dashboard: `http://localhost:3000` · API: `http://localhost:8000/docs`. Put LLM keys in `backend/.env`.
+
+### Option B – Local processes
+
+Docker is not required. The backend connects directly to your PostgreSQL (e.g. Neon) instance and the frontend connects via `NEXT_PUBLIC_API_URL`. Without `REDIS_URL` the worker pool runs inside the API process on an in-memory queue.
 
 ### Prerequisites
 - Python 3.10 – 3.12
@@ -146,6 +197,10 @@ python -m app.database.seed
 # Note: On Windows, run.py enforces SelectorEventLoop for psycopg compatibility
 python run.py
 ```
+To run workers as separate processes, start the API with `EMBEDDED_WORKERS=false` and run `python worker.py` (any number of times) with the same `REDIS_URL`. Send `SIGUSR1` to a worker to log every task's stack.
+
+Run the tests: `pip install -r requirements-dev.txt && pytest` (add `TEST_DATABASE_URL=postgresql+psycopg://…` to run them against Postgres).
+
 Backend API will be available at `http://localhost:8000`. Interactive OpenAPI documentation is available at `http://localhost:8000/docs`.
 
 ### Frontend Setup
@@ -163,22 +218,25 @@ Frontend application will be available at `http://localhost:3000`.
 
 ---
 
-## 7. API Endpoints Reference
+## 8. API Endpoints Reference
 
 | Method | Endpoint | Description |
 |---|---|---|
 | `GET` | `/api/agents` | Lists all registered agents and their active profiles |
-| `POST` | `/api/tasks` | Validates, creates, and dispatches a multi-agent task |
+| `POST` | `/api/tasks` | Validates and creates a task, expands it into a job DAG and enqueues it |
 | `GET` | `/api/tasks` | Lists all tasks ordered by creation date |
 | `GET` | `/api/tasks/{task_id}` | Retrieves full task detail including agent runs, responses, latencies, costs, and judge evaluations |
 | `GET` | `/api/leaderboard` | Real-time leaderboard aggregated from database evaluation records |
-| `GET` | `/api/activity` | Recent activity stream of task and agent lifecycle events |
+| `GET` | `/api/activity` | Recent activity stream of task, agent and job lifecycle events (retries, recoveries, dead letters) |
+
+See [Monitoring API](#monitoring-api) for the orchestration endpoints.
 
 ---
 
-## 8. Reliability & Production Safeguards
+## 9. Reliability & Production Safeguards
 
 - **No Concurrency Violations**: SQLAlchemy `AsyncSession` instances are strictly isolated from concurrent asynchronous network I/O. Agents run pure async HTTP requests in parallel and persist cleanly in sequential commits.
-- **Fail-Safe Orchestration**: A failure in a single agent or evaluator does not crash the orchestration. The system records the individual failure and completes the remaining runs.
+- **Fail-Safe Orchestration**: A failure in a single agent or evaluator does not crash the orchestration. Transient failures are retried with backoff; permanent ones are dead-lettered, their downstream jobs skipped, and the task still finalizes with the remaining runs.
+- **At-least-once delivery, exactly-once effect**: leases + heartbeats guarantee no job is lost when a worker dies; atomic claims and idempotent handlers guarantee re-delivered jobs don't double-apply.
 - **Credential Redaction**: Unhandled exceptions, loggers, and evaluation error handlers automatically scrub API keys and database credentials before returning or logging messages.
 - **Connection Health**: Database connections utilize `pool_pre_ping=True` and connection recycling to handle serverless database sleeps and idle disconnects seamlessly.

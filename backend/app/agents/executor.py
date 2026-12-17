@@ -43,12 +43,14 @@ async def execute_agent(agent: Any, task_prompt: str) -> Dict[str, Any]:
             "output_tokens": 0,
             "total_tokens": 0,
             "latency_ms": 0.0,
-            "estimated_cost": 0.0
+            "estimated_cost": 0.0,
+            "retryable": False,
         }
 
     # Respect agent-specific execution profiles if configured
     temperature = getattr(agent, "temperature", 0.7)
     max_tokens = getattr(agent, "max_tokens", 1024)
+    timeout = getattr(agent, "timeout", None)
     
     # Prefix provider for litellm
     if provider == "gemini":
@@ -69,6 +71,7 @@ async def execute_agent(agent: Any, task_prompt: str) -> Dict[str, Any]:
             ],
             temperature=temperature,
             max_tokens=max_tokens,
+            timeout=timeout,
         )
         
         end_time = time.perf_counter()
@@ -99,7 +102,9 @@ async def execute_agent(agent: Any, task_prompt: str) -> Dict[str, Any]:
         end_time = time.perf_counter()
         latency_ms = (end_time - start_time) * 1000
         error_msg = str(e)
-            
+        # Imported lazily to avoid a circular import at module load.
+        from app.orchestrator.policy import is_retryable_exception
+
         logger.error(f"Error executing agent {getattr(agent, 'name', 'unknown')}: {error_msg}")
         return {
             "status": "failed",
@@ -108,5 +113,7 @@ async def execute_agent(agent: Any, task_prompt: str) -> Dict[str, Any]:
             "output_tokens": 0,
             "total_tokens": 0,
             "latency_ms": latency_ms,
-            "estimated_cost": 0.0
+            "estimated_cost": 0.0,
+            "retryable": is_retryable_exception(e),
+            "error_type": type(e).__name__,
         }

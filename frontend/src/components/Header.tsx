@@ -70,6 +70,9 @@ export function Header() {
               <Link href="/leaderboard" className={`hover:text-[#ededed] transition-colors ${pathname.startsWith('/leaderboard') ? 'text-[#ededed]' : ''}`}>
                 Leaderboard
               </Link>
+              <Link href="/orchestration" className={`hover:text-[#ededed] transition-colors ${pathname.startsWith('/orchestration') ? 'text-[#ededed]' : ''}`}>
+                Orchestration
+              </Link>
             </div>
           )}
         </div>
@@ -132,6 +135,9 @@ export function Header() {
                 </Link>
                 <Link href="/leaderboard" onClick={() => setMobileMenuOpen(false)} className={`text-[15px] font-medium p-2 rounded-lg ${pathname.startsWith('/leaderboard') ? 'bg-white/10 text-white' : 'text-white/60 hover:text-white hover:bg-white/5'}`}>
                   Leaderboard
+                </Link>
+                <Link href="/orchestration" onClick={() => setMobileMenuOpen(false)} className={`text-[15px] font-medium p-2 rounded-lg ${pathname.startsWith('/orchestration') ? 'bg-white/10 text-white' : 'text-white/60 hover:text-white hover:bg-white/5'}`}>
+                  Orchestration
                 </Link>
                 <button onClick={handleLogout} className="text-left text-[15px] font-medium p-2 rounded-lg text-red-400/80 hover:text-red-400 hover:bg-white/5 transition-colors">
                   Log out

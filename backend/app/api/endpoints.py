@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, HTTPException, BackgroundTasks
+from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import JSONResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
@@ -23,13 +23,15 @@ from app.database.connection import get_db
 from app.database.models import Task, Agent, AgentRun, Evaluation, ActivityEvent
 from app.schemas.task import TaskCreate, Task as TaskSchema, TaskDetail
 from app.schemas.agent import Agent as AgentSchema, AgentStats
-from app.services.task_service import process_task
+from app.services.task_service import submit_task
 from pydantic import BaseModel
+import logging
+
+logger = logging.getLogger("arena.api")
 
 class AgentCreateRequest(BaseModel):
     name: str
     model: str
-from app.services.task_service import process_task
 
 router = APIRouter()
 
@@ -74,7 +76,7 @@ async def create_agent(agent_in: AgentCreateRequest, db: AsyncSession = Depends(
     return agent
 
 @router.post("/tasks", response_model=TaskSchema)
-async def create_task(task_in: TaskCreate, background_tasks: BackgroundTasks, db: AsyncSession = Depends(get_db)):
+async def create_task(task_in: TaskCreate, db: AsyncSession = Depends(get_db)):
     # Verify at least one specified agent exists in the system
     stmt_agents = select(Agent.id).where(Agent.id.in_(task_in.agent_ids))
     valid_ids_res = await db.execute(stmt_agents)
@@ -96,8 +98,17 @@ async def create_task(task_in: TaskCreate, background_tasks: BackgroundTasks, db
     await db.commit()
     await db.refresh(task)
     
-    # Safely dispatch background task using validated agent IDs
-    background_tasks.add_task(process_task, task_id, valid_ids)
+    # Expand into a job DAG (execute -> evaluate -> finalize) and enqueue the root jobs
+    # for the worker pool. Preserve the caller's agent order.
+    ordered_ids = [aid for aid in task_in.agent_ids if aid in set(valid_ids)]
+    try:
+        await submit_task(task_id, ordered_ids)
+    except Exception as exc:
+        logger.error("Failed to enqueue task %s: %s", task_id, type(exc).__name__, exc_info=True)
+        task.status = "failed"
+        await db.commit()
+        raise HTTPException(status_code=503, detail="Task could not be queued. Please try again.")
+    await db.refresh(task)
     return task
 
 @router.get("/tasks", response_model=List[TaskSchema])

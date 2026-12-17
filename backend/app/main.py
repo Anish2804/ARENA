@@ -14,10 +14,33 @@ from app.config.settings import settings
 
 logger = logging.getLogger("arena.main")
 
+from contextlib import asynccontextmanager
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    from app.database.connection import engine, Base
+    from app.database import models  # noqa: F401  (register tables)
+    from app.orchestrator import runtime
+
+    # create_all only creates missing tables (jobs, job_attempts on existing deployments).
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+    except Exception as exc:
+        logger.error("Could not ensure database schema: %s", type(exc).__name__)
+    await runtime.start()
+    try:
+        yield
+    finally:
+        await runtime.stop()
+
+
 app = FastAPI(
     title="ARENA API",
-    description="The Operating System for AI Workers - Multi-Agent Orchestration & Evaluation",
-    version="1.0.0"
+    description="The Operating System for AI Workers - Distributed Multi-Agent Orchestration & Evaluation",
+    version="2.0.0",
+    lifespan=lifespan,
 )
 
 app.add_middleware(
@@ -44,8 +67,16 @@ async def global_exception_handler(request: Request, exc: Exception):
     )
 
 from app.api.endpoints import router
+from app.api.orchestration import router as orchestration_router
 app.include_router(router, prefix="/api")
+app.include_router(orchestration_router, prefix="/api")
 
 @app.get("/")
 async def root():
-    return {"message": "Welcome to ARENA API", "version": "1.0.0", "status": "online"}
+    return {"message": "Welcome to ARENA API", "version": "2.0.0", "status": "online"}
+
+@app.get("/health")
+async def health():
+    from app.orchestrator import runtime
+    queue = await runtime.get_queue()
+    return {"status": "ok", "queue_backend": queue.backend, "queue_ok": await queue.ping()}

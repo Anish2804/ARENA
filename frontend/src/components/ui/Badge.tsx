@@ -47,11 +47,17 @@ export function StatusBadge({ status }: { status: string }) {
     failed: "danger",
     active: "success",
     inactive: "outline",
-    error: "danger"
+    error: "danger",
+    succeeded: "success",
+    pending: "default",
+    retrying: "warning",
+    dead: "danger",
+    skipped: "outline",
+    cancelled: "outline",
   };
   
   const variant = statusMap[status.toLowerCase()] || "default";
-  const showDot = ["running", "active"].includes(status.toLowerCase());
+  const showDot = ["running", "active", "retrying"].includes(status.toLowerCase());
 
   return (
     <Badge variant={variant} dot={showDot} className="capitalize font-mono text-[10px] tracking-wider">
