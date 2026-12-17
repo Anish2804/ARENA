@@ -1,12 +1,13 @@
 services:
   - type: web
     name: arena-backend
-    env: python
+    runtime: python
     region: oregon
     plan: free
     rootDir: backend
     buildCommand: pip install -r requirements.txt
     startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health
     envVars:
       - key: PYTHON_VERSION
         value: 3.12.0
@@ -18,12 +19,24 @@ services:
         sync: false
       - key: CORS_ORIGINS
         value: "*"
-      # Redis-backed task queue (e.g. Render Key Value / Upstash). Without it the API
-      # falls back to an in-process queue, which works for a single instance.
+      # Redis-backed task queue, wired to the Key Value instance below. Without it the
+      # API falls back to an in-process queue, which works for a single instance.
       - key: REDIS_URL
-        sync: false
+        fromService:
+          type: keyvalue
+          name: arena-redis
+          property: connectionString
       # Run the worker pool inside the web service (free plan has no background workers).
       - key: EMBEDDED_WORKERS
         value: "true"
       - key: WORKER_CONCURRENCY
         value: "12"
+
+  # Redis-compatible Key Value store for the task queue. Postgres stays the source of
+  # truth, so the queue is rebuilt by the reconciler if this instance restarts.
+  - type: keyvalue
+    name: arena-redis
+    region: oregon
+    plan: free
+    maxmemoryPolicy: noeviction
+    ipAllowList: []  # private network only: reachable from arena-backend, not the internet
